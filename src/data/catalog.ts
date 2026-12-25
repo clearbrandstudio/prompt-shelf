@@ -1,3 +1,5 @@
+import { isAiOutputMarker } from "../lib/blanks";
+
 export type CategoryId =
   | "grokbot"
   | "antigravity"
@@ -114,15 +116,15 @@ Context you may use:
       "Send this prompt.",
       "Fix only the first problem it names. Then score again.",
     ],
-    body: `Look at this like a customer who has never heard of us. Be brutally honest. Rate it out of 10.
+    body: `You did not build this. Review it like a first-time customer who has never heard of us. Be brutally honest. Rate it out of 10.
 
 Give me:
-1. The score, and one sentence on why.
-2. The three things that hurt it most.
-3. The one thing to fix first, and why a stranger would leave if we do not.
+1. The score out of 10, and one sentence on why.
+2. The 3 things that hurt conversion or trust most.
+3. The 1 thing to fix first that moves the score most, and why a stranger would leave if we do not.
 4. What a stranger still cannot picture after 5 seconds.
 
-Do not praise the design to be nice. Do not invent reviews, prices, or client results that are not on the page. If proof is missing, say the proof is missing.
+Do not praise to be polite. Do not invent reviews, prices, or client results that are not on the page. If proof is missing, say the proof is missing. Do not rewrite it yet.
 
 Page or pasted copy:
 [LINK OR THE WORDS ON THE PAGE]
@@ -324,24 +326,68 @@ Do not improve nearby sentences. Do not restyle the page. If you touch anything 
   {
     id: "handoff-note",
     title: "End the day with a note",
-    plain: "A short note so tomorrow's bot does not retry what already failed.",
+    plain: "A short note written from the full record so the next session does not repeat failed turns.",
     tool: "Grok Bot",
     category: "grokbot",
     steps: [
       "Send this when you stop for the day.",
-      "Save the note with the job.",
+      "Make sure it reads the full thread and files, not an earlier summary.",
       "Paste it at the start of the next session.",
     ],
-    body: `Stop here. Write a handoff note for the next session.
-
-Include only:
-- What is done.
-- What we decided.
-- What we already tried that failed.
-- The first step for tomorrow.
-- Any link, file, or page that must not be guessed.
+    body: `Stop here. Using the full thread and files (not an earlier summary), write a handoff note for the next session containing ONLY:
+- Goal (one line):
+- Done:
+- Decided (and why):
+- Tried / ruled out, and why (do not repeat):
+- First step next session:
+- Exact files / URLs / IDs that must not be guessed:
 
 No new ideas. No pep talk. Short enough to paste at the top of tomorrow's chat.`,
+  },
+  {
+    id: "lean-brief",
+    title: "Lean brief",
+    plain: "A one-screen task brief with clear done checks and paths instead of pasted files.",
+    tool: "Grok Bot or Antigravity",
+    category: "grokbot",
+    steps: [
+      "Fill in the outcome, done checks, and file paths.",
+      "Pick the right data class.",
+      "Send it instead of pasting whole files.",
+    ],
+    body: `GOAL: [ONE SENTENCE: THE OUTCOME, NOT THE STEPS]
+DONE MEANS:
+[2 TO 5 CHECKABLE BULLETS]
+INPUTS: [FILE PATHS, URLS, OR IDS — NEVER PASTED FILE BODIES]
+RULES: [ONLY THE RULES THAT APPLY TO THIS TASK]
+DATA CLASS: [PERSONAL / PUBLIC / EMPLOYER / CLIENT / SECRET]
+OUTPUT: [EXACT FORMAT AND LENGTH CAP]
+IF BLOCKED: [THE FALLBACK]
+REPORT BACK: [WHAT TO RETURN]`,
+  },
+  {
+    id: "weekly-review",
+    title: "Proactive weekly review",
+    plain: "One-minute weekly check of what shipped, what stalled, lessons, and next week's top 3 moves.",
+    tool: "Grok Bot",
+    category: "grokbot",
+    steps: [
+      "Paste this week's rough notes or log.",
+      "Keep the review short enough to read in a minute.",
+      "Pick the top 3 moves for Monday before closing the week.",
+    ],
+    body: `Review my week across the goal stack: [CAREER, BUSINESS, MONEY, INVESTMENT].
+
+List:
+- What shipped.
+- What stalled, and why.
+- The top 3 lessons.
+- The 3 highest-leverage moves for next week.
+
+Keep it short enough to read in a minute. No pep talk and no invented wins.
+
+This week's notes or log:
+[PASTE]`,
   },
   {
     id: "one-job-bot",
@@ -386,6 +432,23 @@ Rules:
 - Do not do a specialist's job yourself if that bot exists.
 - Say why the other bots are the wrong fit.
 - If you could not open the source, say so.`,
+  },
+  {
+    id: "delegation-brief",
+    title: "Delegation brief",
+    plain: "Hand off one job with tight file scope, real stakes, dead ends, and a required check.",
+    tool: "Antigravity or Grok Bot",
+    category: "antigravity",
+    steps: [
+      "Name the exact files or section to touch.",
+      "Add any dead ends so the agent does not repeat them.",
+      "Pick the verification check required before it reports back.",
+    ],
+    body: `Goal: [ONE-SENTENCE OUTCOME]
+Scope (surgical): Touch ONLY [EXACT FILES OR SECTION]. Do not rewrite unrelated files.
+Stakes: If this is wrong, [EXACT REAL-WORLD COST].
+Already tried & failed (do not repeat): [DEAD ENDS OR NONE]
+Verification: Before finishing, verify [BUILD / VISUAL / STRANGER CHECK] and report only: done, in progress, blocked, plus exact files changed.`,
   },
   {
     id: "ag-plan-first",
@@ -905,6 +968,33 @@ Slide rules:
 - Note under each slide: what the picture should show, in one line.
 
 No hashtags inside the slides.`,
+  },
+  {
+    id: "humanizer-pass",
+    title: "Humanizer pass",
+    plain: "Rewrites AI-sounding phrases only, keeping every fact, number, link, and your own voice.",
+    tool: "Claude, ChatGPT, or Grok Bot",
+    category: "social",
+    steps: [
+      "Paste your draft and any voice rules to keep.",
+      "Check the short list of what changed and why.",
+      "Verify every fact, number, and link stayed exact.",
+    ],
+    body: `Scan the draft for AI-writing tells: inflated significance, promo adjectives, rule-of-three padding, em-dash overuse, vague attributions, "not just X but Y", filler openers and closers, and over-hedging.
+
+Rules:
+- Rewrite only the flagged spans.
+- Keep every fact, number, name, link, and claim exactly as given.
+- Never add new facts or invented anecdotes.
+- Keep the writer's own voice rules above style advice when they conflict.
+
+Output the revised draft plus a short list of what changed and why.
+
+Voice rules to keep:
+[VOICE RULES OR NONE]
+
+Draft:
+[PASTE]`,
   },
   {
     id: "social-story",
@@ -1526,10 +1616,11 @@ export function categoryById(id: CategoryId): Category {
 }
 
 export function blanksIn(body: string): string[] {
-  const found = body.match(/\[[^\]\n]{2,80}\]/g) ?? [];
+  const found = body.match(/\[[^\]\n]{2,140}\]/g) ?? [];
   const unique: string[] = [];
   for (const item of found) {
+    if (isAiOutputMarker(item)) continue;
     if (!unique.includes(item)) unique.push(item);
   }
-  return unique.slice(0, 8);
+  return unique;
 }
