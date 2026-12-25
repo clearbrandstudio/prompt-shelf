@@ -1,13 +1,39 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Check, Copy, Download, Plus, Search, Star, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  blanksIn,
+  Check,
+  CheckSquare,
+  Copy,
+  Download,
+  Link2,
+  Lock,
+  Plus,
+  Search,
+  Star,
+  Unlock,
+  X,
+} from "lucide-react";
+import {
   categories,
   categoryById,
   prompts,
   type CategoryId,
   type PromptItem,
 } from "@/data/catalog";
+import {
+  AUTO_LOCK_MS,
+  decryptPrivatePrompts,
+  downloadEncryptedVault,
+  encryptPrivatePrompts,
+  loadStoredVault,
+  mergePrivatePrompts,
+  saveStoredVault,
+  VaultError,
+} from "@/lib/private-vault";
+import { buildShareUrl, parseShareHash, selectedToMarkdown, writeClipboard } from "@/lib/share";
+import { CommandPalette, type PaletteEntry } from "@/components/command-palette";
+import { PrivateVaultSection } from "@/components/private-vault-section";
+import { PromptDetailSheet } from "@/components/prompt-detail-sheet";
+import { Sheet } from "@/components/sheet";
 
 const SAVED_KEY = "prompt-shelf-saved";
 const CUSTOM_KEY = "prompt-shelf-custom";
@@ -22,6 +48,9 @@ const helpChoices: { label: string; detail: string; cat: CategoryId }[] = [
   { label: "Antigravity", detail: "Plan first, WordPress, skills", cat: "antigravity" },
   { label: "Tell a coder", detail: "Build one thing, do not redesign", cat: "vibe" },
 ];
+
+type ActiveCategory = CategoryId | "all" | "saved" | "private";
+type OpenTarget = { item: PromptItem; isPrivate: boolean } | null;
 
 function loadList(key: string): string[] {
   try {
@@ -61,22 +90,6 @@ function isPrompt(value: unknown): value is PromptItem {
   );
 }
 
-async function writeClipboard(text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.left = "-9999px";
-    document.body.appendChild(area);
-    area.select();
-    document.execCommand("copy");
-    area.remove();
-  }
-}
-
 function toMarkdown(items: PromptItem[]) {
   return items
     .map((item) => {
@@ -88,47 +101,162 @@ function toMarkdown(items: PromptItem[]) {
 
 export function Shelf() {
   const [query, setQuery] = useState("");
-  const [category, setCategory] = useState<CategoryId | "all" | "saved">("all");
-  const [openId, setOpenId] = useState<string | null>(null);
+  const [category, setCategory] = useState<ActiveCategory>("all");
+  const [openTarget, setOpenTarget] = useState<OpenTarget>(null);
   const [help, setHelp] = useState(false);
   const [adding, setAdding] = useState(false);
-  const [copied, setCopied] = useState<string | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
   const [savedIds, setSavedIds] = useState<string[]>([]);
   const [custom, setCustom] = useState<PromptItem[]>([]);
+
+  // Multi-select & share state
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [shareIds, setShareIds] = useState<string[] | null>(null);
+
+  // Encrypted private vault state (plaintext lives only in memory while unlocked)
+  const [hasVault, setHasVault] = useState(false);
+  const [vaultUnlocked, setVaultUnlocked] = useState(false);
+  const [privatePrompts, setPrivatePrompts] = useState<PromptItem[]>([]);
+  const [idleLockedMessage, setIdleLockedMessage] = useState<string | null>(null);
+  const passphraseRef = useRef<string | null>(null);
+
+  const catalogIdSet = useMemo(() => new Set(prompts.map((p) => p.id)), []);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+  }, []);
 
   useEffect(() => {
     setSavedIds(loadList(SAVED_KEY));
     setCustom(loadCustom());
+    setHasVault(Boolean(loadStoredVault()));
+    setShareIds(parseShareHash(window.location.hash));
+
+    function onHashChange() {
+      setShareIds(parseShareHash(window.location.hash));
+    }
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
   useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(null), 2400);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
+    function onGlobalKeyDown(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    }
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, []);
 
   useEffect(() => {
-    const locked = Boolean(openId || help || adding);
+    if (!copiedId) return;
+    const timer = window.setTimeout(() => setCopiedId(null), 2400);
+    return () => window.clearTimeout(timer);
+  }, [copiedId]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 2800);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
+    const locked = Boolean(openTarget || help || adding || paletteOpen);
     document.body.style.overflow = locked ? "hidden" : "";
     return () => {
       document.body.style.overflow = "";
     };
-  }, [openId, help, adding]);
+  }, [openTarget, help, adding, paletteOpen]);
 
-  const all = useMemo(() => [...prompts, ...custom], [custom]);
+  const lockVault = useCallback((reason?: string) => {
+    passphraseRef.current = null;
+    setPrivatePrompts([]);
+    setVaultUnlocked(false);
+    setOpenTarget((current) => (current?.isPrivate ? null : current));
+    if (reason) {
+      setIdleLockedMessage(reason);
+    }
+  }, []);
+
+  // Auto-lock private vault after 15 minutes of inactivity.
+  useEffect(() => {
+    if (!vaultUnlocked) return;
+    let timer = window.setTimeout(() => {
+      lockVault("Locked after 15 minutes of inactivity.");
+    }, AUTO_LOCK_MS);
+
+    function resetIdleTimer() {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        lockVault("Locked after 15 minutes of inactivity.");
+      }, AUTO_LOCK_MS);
+    }
+
+    const events: (keyof WindowEventMap)[] = ["pointerdown", "keydown", "input", "scroll"];
+    for (const evt of events) {
+      window.addEventListener(evt, resetIdleTimer, { passive: true });
+    }
+    return () => {
+      window.clearTimeout(timer);
+      for (const evt of events) {
+        window.removeEventListener(evt, resetIdleTimer);
+      }
+    };
+  }, [vaultUnlocked, lockVault]);
+
+  // Clear passphrase ref on unmount.
+  useEffect(() => {
+    return () => {
+      passphraseRef.current = null;
+    };
+  }, []);
+
+  const allPublicAndCustom = useMemo(() => [...prompts, ...custom], [custom]);
+
+  const sharedItems = useMemo(() => {
+    if (shareIds === null) return null;
+    const byId = new Map(prompts.map((p) => [p.id, p]));
+    return shareIds
+      .map((id) => byId.get(id))
+      .filter((item): item is PromptItem => Boolean(item));
+  }, [shareIds]);
 
   const visible = useMemo(() => {
+    const source = sharedItems !== null ? sharedItems : allPublicAndCustom;
     const q = query.trim().toLowerCase();
-    return all.filter((item) => {
-      if (category === "saved" && !savedIds.includes(item.id)) return false;
-      if (category !== "all" && category !== "saved" && item.category !== category) return false;
+    return source.filter((item) => {
+      if (sharedItems === null) {
+        if (category === "private") return false;
+        if (category === "saved" && !savedIds.includes(item.id)) return false;
+        if (category !== "all" && category !== "saved" && item.category !== category) return false;
+      }
       if (!q) return true;
       const hay = `${item.title} ${item.plain} ${item.tool} ${item.body}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [all, category, query, savedIds]);
+  }, [allPublicAndCustom, sharedItems, category, query, savedIds]);
 
-  const open = all.find((item) => item.id === openId) ?? null;
+  const paletteEntries = useMemo<PaletteEntry[]>(() => {
+    const pub = allPublicAndCustom.map((item) => ({ item, isPrivate: false }));
+    if (!vaultUnlocked) return pub;
+    const priv = privatePrompts.map((item) => ({ item, isPrivate: true }));
+    return [...priv, ...pub];
+  }, [allPublicAndCustom, privatePrompts, vaultUnlocked]);
+
+  const selectedItems = useMemo(() => {
+    const selectedSet = new Set(selectedIds);
+    return allPublicAndCustom.filter((item) => selectedSet.has(item.id));
+  }, [allPublicAndCustom, selectedIds]);
+
+  const shareableSelectedCount = useMemo(
+    () => selectedIds.filter((id) => catalogIdSet.has(id)).length,
+    [selectedIds, catalogIdSet],
+  );
 
   function rememberSaved(next: string[]) {
     setSavedIds(next);
@@ -139,13 +267,54 @@ export function Shelf() {
     rememberSaved(savedIds.includes(id) ? savedIds.filter((x) => x !== id) : [...savedIds, id]);
   }
 
+  function toggleSelected(id: string) {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  function exitSelectMode() {
+    setSelectMode(false);
+    setSelectedIds([]);
+  }
+
+  function clearShareFilter() {
+    setShareIds(null);
+    if (window.location.hash.startsWith("#share=")) {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    }
+  }
+
   async function copyItem(item: PromptItem) {
     await writeClipboard(item.body);
-    setCopied(item.id);
+    setCopiedId(item.id);
+    showToast("Copied. Paste it now. Change the [brackets] first if you see any.");
+  }
+
+  async function handleCopySelected() {
+    if (selectedItems.length === 0) return;
+    await writeClipboard(selectedToMarkdown(selectedItems));
+    showToast(
+      `Copied ${selectedItems.length} prompt${selectedItems.length === 1 ? "" : "s"} as Markdown (blanks left empty).`,
+    );
+  }
+
+  async function handleCopyShareLink() {
+    const url = buildShareUrl(selectedIds, catalogIdSet);
+    if (!url) {
+      showToast("Only built-in library prompts can be placed in a share link.");
+      return;
+    }
+    await writeClipboard(url);
+    const skipped = selectedIds.length - shareableSelectedCount;
+    showToast(
+      skipped > 0
+        ? `Share link copied (${shareableSelectedCount} library prompts; ${skipped} local-only skipped).`
+        : `Share link copied (${shareableSelectedCount} prompt${shareableSelectedCount === 1 ? "" : "s"}).`,
+    );
   }
 
   function downloadLibrary() {
-    const blob = new Blob([toMarkdown(all)], { type: "text/markdown" });
+    // Public catalog + unencrypted custom prompts only. Never includes private prompts.
+    const blob = new Blob([toMarkdown(allPublicAndCustom)], { type: "text/markdown" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -154,36 +323,135 @@ export function Shelf() {
     URL.revokeObjectURL(url);
   }
 
+  async function handleCreateVault(passphrase: string) {
+    const envelope = await encryptPrivatePrompts([], passphrase);
+    saveStoredVault(envelope);
+    passphraseRef.current = passphrase;
+    setPrivatePrompts([]);
+    setHasVault(true);
+    setVaultUnlocked(true);
+    setIdleLockedMessage(null);
+  }
+
+  async function handleUnlockVault(passphrase: string) {
+    const stored = loadStoredVault();
+    if (!stored) {
+      throw new VaultError("INVALID_FILE", "No encrypted vault found in this browser.");
+    }
+    const decrypted = await decryptPrivatePrompts(stored, passphrase);
+    passphraseRef.current = passphrase;
+    setPrivatePrompts(decrypted);
+    setVaultUnlocked(true);
+    setIdleLockedMessage(null);
+  }
+
+  async function persistPrivatePrompts(nextItems: PromptItem[], overridePassphrase?: string) {
+    const passphrase = overridePassphrase ?? passphraseRef.current;
+    if (!passphrase) {
+      throw new VaultError("WRONG_PASSPHRASE", "Unlock your private vault first.");
+    }
+    const envelope = await encryptPrivatePrompts(nextItems, passphrase);
+    saveStoredVault(envelope);
+    passphraseRef.current = passphrase;
+    setPrivatePrompts(nextItems);
+    setHasVault(true);
+    setVaultUnlocked(true);
+    setIdleLockedMessage(null);
+  }
+
+  async function handleSavePrivatePrompt(item: PromptItem) {
+    const exists = privatePrompts.some((p) => p.id === item.id);
+    const next = exists
+      ? privatePrompts.map((p) => (p.id === item.id ? item : p))
+      : [item, ...privatePrompts];
+    await persistPrivatePrompts(next);
+    setOpenTarget((cur) => (cur?.isPrivate && cur.item.id === item.id ? { item, isPrivate: true } : cur));
+  }
+
+  async function handleDeletePrivatePrompt(id: string) {
+    const next = privatePrompts.filter((p) => p.id !== id);
+    await persistPrivatePrompts(next);
+    setOpenTarget((cur) => (cur?.isPrivate && cur.item.id === id ? null : cur));
+  }
+
+  function handleExportVault() {
+    const stored = loadStoredVault();
+    if (!stored) return;
+    downloadEncryptedVault(stored);
+    showToast("Encrypted backup downloaded (prompt-shelf-private.json).");
+  }
+
+  async function handleImportVault(
+    imported: PromptItem[],
+    mode: "merge" | "replace",
+    importPassphrase: string,
+  ) {
+    if (mode === "merge" && vaultUnlocked && passphraseRef.current) {
+      const merged = mergePrivatePrompts(privatePrompts, imported);
+      await persistPrivatePrompts(merged, passphraseRef.current);
+      return;
+    }
+    const activePass = vaultUnlocked && passphraseRef.current ? passphraseRef.current : importPassphrase;
+    await persistPrivatePrompts(imported, activePass);
+  }
+
   return (
     <div className="min-h-dvh bg-paper text-ink">
       <header className="border-b border-line bg-paper">
-        <div className="mx-auto flex max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6">
-          <div className="flex items-start justify-between gap-4">
+        <div className="mx-auto flex max-w-5xl flex-col gap-5 px-4 py-6 sm:px-6">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
             <div>
               <p className="text-sm font-medium tracking-wide text-ember">Clear Brand Studio</p>
               <h1 className="mt-1 font-display text-4xl font-semibold tracking-tight sm:text-5xl">
                 Prompt Shelf
               </h1>
               <p className="mt-2 max-w-xl text-base leading-relaxed text-muted">
-                Tap a card. Press the orange Copy button. Paste it into the tool named on the card.
-                Change anything inside [square brackets].
+                Tap a card, fill in any [square brackets], and copy. Keep private prompts locked
+                with a passphrase in this browser.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={downloadLibrary}
-              className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-full border border-line bg-card px-4 text-sm font-medium"
-            >
-              <Download className="size-4" aria-hidden />
-              Save for Git
-            </button>
+            <div className="flex flex-wrap items-center gap-2 sm:shrink-0 sm:flex-nowrap">
+              <button
+                type="button"
+                onClick={() => setPaletteOpen(true)}
+                className="inline-flex min-h-11 items-center gap-2 whitespace-nowrap rounded-full border border-line bg-card px-4 text-sm font-medium text-ink hover:border-ember"
+              >
+                <Search className="size-4 text-ember" aria-hidden />
+                <span className="sm:hidden">Search prompts</span>
+                <span className="hidden sm:inline">Search</span>
+                <kbd className="hidden rounded border border-line bg-paper px-1.5 py-0.5 font-sans text-[11px] text-muted sm:inline">
+                  ⌘K
+                </kbd>
+              </button>
+              <button
+                type="button"
+                onClick={() => (selectMode ? exitSelectMode() : setSelectMode(true))}
+                aria-pressed={selectMode}
+                className={`inline-flex min-h-11 items-center gap-2 whitespace-nowrap rounded-full px-4 text-sm font-medium ${
+                  selectMode
+                    ? "bg-ink text-ember-ink"
+                    : "border border-line bg-card text-ink hover:border-ember"
+                }`}
+              >
+                <CheckSquare className="size-4" aria-hidden />
+                {selectMode ? "Done selecting" : "Select"}
+              </button>
+              <button
+                type="button"
+                onClick={downloadLibrary}
+                className="inline-flex min-h-11 shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-line bg-card px-4 text-sm font-medium hover:border-ember"
+              >
+                <Download className="size-4" aria-hidden />
+                Save for Git
+              </button>
+            </div>
           </div>
 
-          <ol className="grid gap-3 sm:grid-cols-3">
+          <ol className="hidden gap-3 sm:grid sm:grid-cols-3">
             {[
               ["1", "Pick a card"],
-              ["2", "Press Copy"],
-              ["3", "Paste it"],
+              ["2", "Fill the blanks"],
+              ["3", "Copy and paste"],
             ].map(([n, label]) => (
               <li
                 key={n}
@@ -198,35 +466,75 @@ export function Shelf() {
           </ol>
 
           <label className="block">
-            <span className="sr-only">Search prompts</span>
+            <span className="sr-only">Filter prompts on page</span>
             <span className="flex min-h-14 items-center gap-3 rounded-2xl border border-line bg-card px-4 focus-within:border-ember">
-              <Search className="size-5 text-muted" aria-hidden />
+              <Search className="size-5 shrink-0 text-muted" aria-hidden />
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="What do you need? Try facebook, grill, food, website"
-                className="w-full bg-transparent py-3 text-base outline-none placeholder:text-muted"
+                placeholder="What do you need? Try facebook, grill, food, brief"
+                className="min-w-0 w-full bg-transparent py-3 text-base outline-none placeholder:text-muted"
               />
               {query ? (
-                <button type="button" onClick={() => setQuery("")} className="min-h-11 min-w-11 text-muted" aria-label="Clear search">
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  className="min-h-11 min-w-11 shrink-0 text-muted"
+                  aria-label="Clear search"
+                >
                   <X className="mx-auto size-4" />
                 </button>
               ) : null}
             </span>
           </label>
 
-          <div className="flex flex-wrap gap-2">
-            <FilterChip active={category === "all"} onClick={() => setCategory("all")}>
-              All {all.length}
+          <div
+            className="flex flex-nowrap gap-2 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0"
+            role="group"
+            aria-label="Prompt categories"
+          >
+            <FilterChip
+              active={category === "all" && sharedItems === null}
+              onClick={() => {
+                if (sharedItems !== null) clearShareFilter();
+                setCategory("all");
+              }}
+            >
+              All {allPublicAndCustom.length}
             </FilterChip>
-            <FilterChip active={category === "saved"} onClick={() => setCategory("saved")}>
+            <FilterChip
+              active={category === "saved" && sharedItems === null}
+              onClick={() => {
+                if (sharedItems !== null) clearShareFilter();
+                setCategory("saved");
+              }}
+            >
               Saved {savedIds.length}
+            </FilterChip>
+            <FilterChip
+              active={category === "private" && sharedItems === null}
+              onClick={() => {
+                if (sharedItems !== null) clearShareFilter();
+                setCategory("private");
+              }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {vaultUnlocked ? (
+                  <Unlock className="size-3.5" aria-hidden />
+                ) : (
+                  <Lock className="size-3.5" aria-hidden />
+                )}
+                Private{vaultUnlocked ? ` ${privatePrompts.length}` : ""}
+              </span>
             </FilterChip>
             {categories.map((cat) => (
               <FilterChip
                 key={cat.id}
-                active={category === cat.id}
-                onClick={() => setCategory(cat.id)}
+                active={category === cat.id && sharedItems === null}
+                onClick={() => {
+                  if (sharedItems !== null) clearShareFilter();
+                  setCategory(cat.id);
+                }}
               >
                 {cat.label}
               </FilterChip>
@@ -235,189 +543,310 @@ export function Shelf() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-5xl px-4 py-6 sm:px-6">
-        <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <h2 className="font-display text-2xl font-semibold">
-              {category === "all"
-                ? "Every prompt"
-                : category === "saved"
-                  ? "Saved on this browser"
-                  : categoryById(category).label}
-            </h2>
-            <p className="mt-1 text-sm text-muted">
-              {category === "all"
-                ? "New ones you add stay on this browser until you download them for the repo."
-                : category === "saved"
-                  ? "Stars stay on this browser only."
-                  : categoryById(category).blurb}
-            </p>
-          </div>
-          <div className="flex gap-2">
+      <main className={`mx-auto max-w-5xl px-4 py-6 sm:px-6 ${selectMode ? "pb-32" : ""}`}>
+        {sharedItems !== null ? (
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-ember/40 bg-ember-soft px-4 py-3.5">
+            <div>
+              <p className="text-sm font-semibold text-ink">Shared selection</p>
+              <p className="text-sm text-muted">
+                Showing {sharedItems.length} shared prompt{sharedItems.length === 1 ? "" : "s"} from
+                this link.
+              </p>
+            </div>
             <button
               type="button"
-              onClick={() => setHelp(true)}
-              className="min-h-11 rounded-full border border-line bg-card px-4 text-sm font-medium"
+              onClick={clearShareFilter}
+              className="min-h-11 rounded-full bg-ember px-4 text-sm font-medium text-ember-ink"
             >
-              I am not sure
+              Show all
             </button>
-            <button
-              type="button"
-              onClick={() => setAdding(true)}
-              className="inline-flex min-h-11 items-center gap-2 rounded-full bg-ember px-4 text-sm font-medium text-ember-ink"
-            >
-              <Plus className="size-4" aria-hidden />
-              Add one we learned
-            </button>
-          </div>
-        </div>
-
-        {category === "all" && !query ? (
-          <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {categories.map((cat) => (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() => setCategory(cat.id)}
-                className="rounded-2xl border border-line bg-card p-4 text-left hover:border-ember"
-              >
-                <p className="text-xs font-medium tracking-wide text-ember">{cat.kid}</p>
-                <p className="mt-1 font-display text-xl font-semibold">{cat.label}</p>
-                <p className="mt-1 text-sm leading-relaxed text-muted">{cat.blurb}</p>
-              </button>
-            ))}
           </div>
         ) : null}
 
-        {visible.length === 0 ? (
-          <div className="rounded-2xl border border-line bg-card px-5 py-10 text-center">
-            <p className="font-display text-2xl font-semibold">Nothing matched.</p>
-            <p className="mt-2 text-muted">Try a simpler word, like facebook, video, or grill.</p>
-            <button
-              type="button"
-              onClick={() => {
-                setQuery("");
-                setHelp(true);
-              }}
-              className="mt-5 min-h-11 rounded-full bg-ember px-5 font-medium text-ember-ink"
-            >
-              Help me pick
-            </button>
-          </div>
+        {category === "private" && sharedItems === null ? (
+          <PrivateVaultSection
+            hasVault={hasVault}
+            unlocked={vaultUnlocked}
+            prompts={privatePrompts}
+            idleLockedMessage={idleLockedMessage}
+            onCreateVault={handleCreateVault}
+            onUnlockVault={handleUnlockVault}
+            onLockVault={() => lockVault()}
+            onSavePrompt={handleSavePrivatePrompt}
+            onDeletePrompt={handleDeletePrivatePrompt}
+            onExportVault={handleExportVault}
+            onImportVault={handleImportVault}
+            onOpenPrompt={(item) => setOpenTarget({ item, isPrivate: true })}
+          />
         ) : (
-          <ul className="flex flex-col gap-3">
-            {visible.map((item) => (
-              <li key={item.id}>
-                <article className="rounded-2xl border border-line bg-card p-4 sm:p-5">
-                  <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
-                    <button
-                      type="button"
-                      onClick={() => setOpenId(item.id)}
-                      className="min-w-0 flex-1 text-left"
-                    >
-                      <p className="text-xs font-medium tracking-wide text-ember">
-                        {categoryById(item.category).label} · {item.tool}
-                      </p>
-                      <h3 className="mt-1 font-display text-2xl font-semibold leading-tight">
-                        {item.title}
-                      </h3>
-                      <p className="mt-2 text-base leading-relaxed text-muted">{item.plain}</p>
-                    </button>
-                    <div className="flex shrink-0 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => toggleSaved(item.id)}
-                        aria-pressed={savedIds.includes(item.id)}
-                        aria-label={savedIds.includes(item.id) ? "Unsave" : "Save"}
-                        className="inline-flex min-h-12 min-w-12 items-center justify-center rounded-full border border-line"
+          <>
+            <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <h2 className="font-display text-2xl font-semibold">
+                  {sharedItems !== null
+                    ? "Shared selection"
+                    : category === "all"
+                      ? "Every prompt"
+                      : category === "saved"
+                        ? "Saved on this browser"
+                        : category === "private"
+                          ? "My private prompts"
+                          : categoryById(category).label}
+                </h2>
+                <p className="mt-1 text-sm text-muted">
+                  {sharedItems !== null
+                    ? "Public library prompts from the share link."
+                    : category === "all"
+                      ? "New ones you add stay on this browser until you download them for the repo."
+                      : category === "saved"
+                        ? "Stars stay on this browser only."
+                        : category === "private"
+                          ? "Encrypted in this browser only."
+                          : categoryById(category).blurb}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHelp(true)}
+                  className="min-h-11 rounded-full border border-line bg-card px-4 text-sm font-medium"
+                >
+                  I am not sure
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdding(true)}
+                  className="inline-flex min-h-11 items-center gap-2 rounded-full bg-ember px-4 text-sm font-medium text-ember-ink"
+                >
+                  <Plus className="size-4" aria-hidden />
+                  Add one we learned
+                </button>
+              </div>
+            </div>
+
+            {sharedItems === null && category === "all" && !query && !selectMode ? (
+              <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {categories.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setCategory(cat.id)}
+                    className="rounded-2xl border border-line bg-card p-4 text-left hover:border-ember"
+                  >
+                    <p className="text-xs font-medium tracking-wide text-ember">{cat.kid}</p>
+                    <p className="mt-1 font-display text-xl font-semibold">{cat.label}</p>
+                    <p className="mt-1 text-sm leading-relaxed text-muted">{cat.blurb}</p>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            {visible.length === 0 ? (
+              <div className="rounded-2xl border border-line bg-card px-5 py-10 text-center">
+                <p className="font-display text-2xl font-semibold">Nothing matched.</p>
+                <p className="mt-2 text-muted">
+                  {sharedItems !== null
+                    ? "None of the prompt IDs in this share link matched the library."
+                    : "Try a simpler word, like facebook, video, or grill."}
+                </p>
+                {sharedItems !== null ? (
+                  <button
+                    type="button"
+                    onClick={clearShareFilter}
+                    className="mt-5 min-h-11 rounded-full bg-ember px-5 font-medium text-ember-ink"
+                  >
+                    Show all prompts
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery("");
+                      setHelp(true);
+                    }}
+                    className="mt-5 min-h-11 rounded-full bg-ember px-5 font-medium text-ember-ink"
+                  >
+                    Help me pick
+                  </button>
+                )}
+              </div>
+            ) : (
+              <ul className="flex flex-col gap-3">
+                {visible.map((item) => {
+                  const isSelected = selectedIds.includes(item.id);
+                  return (
+                    <li key={item.id}>
+                      <article
+                        className={`rounded-2xl border bg-card p-4 transition-colors sm:p-5 ${
+                          selectMode && isSelected ? "border-ember bg-ember-soft/35" : "border-line"
+                        }`}
                       >
-                        <Star
-                          className={`size-5 ${savedIds.includes(item.id) ? "fill-ember text-ember" : "text-ink"}`}
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => copyItem(item)}
-                        className="inline-flex min-h-12 flex-1 items-center justify-center gap-2 rounded-full bg-ember px-5 font-medium text-ember-ink sm:flex-none"
-                      >
-                        {copied === item.id ? <Check className="size-4" /> : <Copy className="size-4" />}
-                        {copied === item.id ? "Copied" : "Copy"}
-                      </button>
-                    </div>
-                  </div>
-                </article>
-              </li>
-            ))}
-          </ul>
+                        <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+                          <div className="flex min-w-0 flex-1 items-start gap-3">
+                            {selectMode ? (
+                              <label className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-xl">
+                                <input
+                                  type="checkbox"
+                                  checked={isSelected}
+                                  onChange={() => toggleSelected(item.id)}
+                                  aria-label={`Select ${item.title}`}
+                                  className="size-5 accent-[var(--color-ember)]"
+                                />
+                              </label>
+                            ) : null}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                selectMode
+                                  ? toggleSelected(item.id)
+                                  : setOpenTarget({ item, isPrivate: false })
+                              }
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <p className="text-xs font-medium tracking-wide text-ember">
+                                {categoryById(item.category).label} · {item.tool}
+                              </p>
+                              <h3 className="mt-1 font-display text-2xl font-semibold leading-tight">
+                                {item.title}
+                              </h3>
+                              <p className="mt-2 text-base leading-relaxed text-muted">
+                                {item.plain}
+                              </p>
+                            </button>
+                          </div>
+
+                          <div className="flex shrink-0 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => toggleSaved(item.id)}
+                              aria-pressed={savedIds.includes(item.id)}
+                              aria-label={savedIds.includes(item.id) ? "Unsave" : "Save"}
+                              className="inline-flex min-h-12 min-w-12 items-center justify-center rounded-full border border-line bg-card"
+                            >
+                              <Star
+                                className={`size-5 ${savedIds.includes(item.id) ? "fill-ember text-ember" : "text-ink"}`}
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => copyItem(item)}
+                              className="inline-flex min-h-12 flex-1 items-center justify-center gap-2 rounded-full bg-ember px-5 font-medium text-ember-ink sm:flex-none"
+                            >
+                              {copiedId === item.id ? (
+                                <Check className="size-4" aria-hidden />
+                              ) : (
+                                <Copy className="size-4" aria-hidden />
+                              )}
+                              {copiedId === item.id ? "Copied" : "Copy"}
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
+            {sharedItems === null ? (
+              <PrivateVaultSection
+                hasVault={hasVault}
+                unlocked={vaultUnlocked}
+                prompts={privatePrompts}
+                idleLockedMessage={idleLockedMessage}
+                onCreateVault={handleCreateVault}
+                onUnlockVault={handleUnlockVault}
+                onLockVault={() => lockVault()}
+                onSavePrompt={handleSavePrivatePrompt}
+                onDeletePrompt={handleDeletePrivatePrompt}
+                onExportVault={handleExportVault}
+                onImportVault={handleImportVault}
+                onOpenPrompt={(item) => setOpenTarget({ item, isPrivate: true })}
+              />
+            ) : null}
+          </>
         )}
       </main>
 
-      {copied && !open ? (
-        <div className="fixed inset-x-0 bottom-4 z-30 mx-auto w-[min(100%-2rem,28rem)] rounded-2xl bg-ink px-4 py-3 text-center text-sm text-ember-ink">
-          Copied. Paste it now. Change the [brackets] first if you see any.
+      {selectMode ? (
+        <div
+          role="region"
+          aria-label="Selection actions"
+          className="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-paper/95 backdrop-blur"
+        >
+          <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-6">
+            <p className="text-sm font-semibold text-ink">
+              {selectedIds.length} selected
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={selectedItems.length === 0}
+                onClick={handleCopySelected}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-ember px-4 text-sm font-medium text-ember-ink disabled:opacity-50"
+              >
+                <Copy className="size-4" aria-hidden />
+                Copy selected
+              </button>
+              <button
+                type="button"
+                disabled={shareableSelectedCount === 0}
+                onClick={handleCopyShareLink}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-line bg-card px-4 text-sm font-medium text-ink disabled:opacity-50"
+              >
+                <Link2 className="size-4" aria-hidden />
+                Share link
+              </button>
+              <button
+                type="button"
+                disabled={selectedIds.length === 0}
+                onClick={() => setSelectedIds([])}
+                className="min-h-11 rounded-full border border-line bg-card px-3.5 text-sm font-medium text-ink disabled:opacity-50"
+              >
+                Clear selection
+              </button>
+              <button
+                type="button"
+                onClick={exitSelectMode}
+                className="min-h-11 rounded-full border border-line bg-card px-3.5 text-sm font-medium text-muted hover:text-ink"
+              >
+                Exit select
+              </button>
+            </div>
+          </div>
         </div>
       ) : null}
 
-      {open ? (
-        <Sheet title={open.title} onClose={() => setOpenId(null)}>
-          <p className="text-sm font-medium text-ember">
-            {categoryById(open.category).label} · Paste into {open.tool}
-          </p>
-          <h2 className="mt-2 font-display text-3xl font-semibold leading-tight">{open.title}</h2>
-          <p className="mt-3 text-lg leading-relaxed">{open.plain}</p>
-
-          <h3 className="mt-6 text-sm font-medium tracking-wide text-muted">Do this</h3>
-          <ol className="mt-2 flex flex-col gap-2">
-            {open.steps.map((step, index) => (
-              <li key={step} className="flex gap-3 rounded-2xl bg-ember-soft px-4 py-3">
-                <span className="font-medium text-ember">{index + 1}</span>
-                <span>{step}</span>
-              </li>
-            ))}
-          </ol>
-
-          {blanksIn(open.body).length > 0 ? (
-            <>
-              <h3 className="mt-6 text-sm font-medium tracking-wide text-muted">
-                Change these words
-              </h3>
-              <ul className="mt-2 flex flex-col gap-2">
-                {blanksIn(open.body).map((blank) => (
-                  <li key={blank} className="rounded-xl border border-line bg-card px-3 py-2 font-medium">
-                    {blank}
-                  </li>
-                ))}
-              </ul>
-            </>
-          ) : (
-            <p className="mt-6 text-sm text-muted">No blanks. You can paste this as it is.</p>
-          )}
-
-          <h3 className="mt-6 text-sm font-medium tracking-wide text-muted">The prompt</h3>
-          <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-2xl border border-line bg-card p-4 font-sans text-sm leading-relaxed">
-            {open.body}
-          </pre>
-
-          <div className="sticky bottom-0 mt-5 flex gap-2 bg-paper py-3">
-            <button
-              type="button"
-              onClick={() => toggleSaved(open.id)}
-              className="min-h-14 min-w-14 rounded-full border border-line bg-card"
-              aria-label={savedIds.includes(open.id) ? "Unsave" : "Save"}
-            >
-              <Star className={`mx-auto size-5 ${savedIds.includes(open.id) ? "fill-ember text-ember" : ""}`} />
-            </button>
-            <button
-              type="button"
-              onClick={() => copyItem(open)}
-              className="inline-flex min-h-14 flex-1 items-center justify-center gap-2 rounded-full bg-ember px-5 text-base font-medium text-ember-ink"
-            >
-              {copied === open.id ? <Check className="size-5" /> : <Copy className="size-5" />}
-              {copied === open.id ? "Copied. Go paste it." : "Copy this prompt"}
-            </button>
-          </div>
-        </Sheet>
+      {toast && !openTarget ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed inset-x-0 z-30 mx-auto w-[min(100%-2rem,30rem)] rounded-2xl bg-ink px-4 py-3 text-center text-sm text-ember-ink ${
+            selectMode ? "bottom-20" : "bottom-4"
+          }`}
+        >
+          {toast}
+        </div>
       ) : null}
+
+      {openTarget ? (
+        <PromptDetailSheet
+          item={openTarget.item}
+          isPrivate={openTarget.isPrivate}
+          isSaved={!openTarget.isPrivate && savedIds.includes(openTarget.item.id)}
+          onToggleSaved={
+            openTarget.isPrivate ? undefined : () => toggleSaved(openTarget.item.id)
+          }
+          onClose={() => setOpenTarget(null)}
+        />
+      ) : null}
+
+      <CommandPalette
+        open={paletteOpen}
+        entries={paletteEntries}
+        onSelect={(entry) => setOpenTarget(entry)}
+        onClose={() => setPaletteOpen(false)}
+      />
 
       {help ? (
         <Sheet title="What do you want to make?" onClose={() => setHelp(false)}>
@@ -428,6 +857,7 @@ export function Shelf() {
                 key={choice.cat}
                 type="button"
                 onClick={() => {
+                  if (sharedItems !== null) clearShareFilter();
                   setCategory(choice.cat);
                   setQuery("");
                   setHelp(false);
@@ -450,7 +880,7 @@ export function Shelf() {
             setCustom(next);
             localStorage.setItem(CUSTOM_KEY, JSON.stringify(next));
             setAdding(false);
-            setOpenId(item.id);
+            setOpenTarget({ item, isPrivate: false });
             setCategory("all");
           }}
         />
@@ -473,53 +903,12 @@ function FilterChip({
       type="button"
       onClick={onClick}
       aria-pressed={active}
-      className={`min-h-11 rounded-full px-4 text-sm font-medium ${
+      className={`min-h-11 shrink-0 whitespace-nowrap rounded-full px-4 text-sm font-medium ${
         active ? "bg-ember text-ember-ink" : "border border-line bg-card text-ink"
       }`}
     >
       {children}
     </button>
-  );
-}
-
-function Sheet({
-  title,
-  onClose,
-  children,
-}: {
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-}) {
-  useEffect(() => {
-    function onKey(event: KeyboardEvent) {
-      if (event.key === "Escape") onClose();
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  return (
-    <div className="fixed inset-0 z-40 flex items-end justify-center bg-ink/40 sm:items-center sm:p-6">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        className="max-h-[100dvh] w-full overflow-y-auto bg-paper px-4 py-4 sm:max-h-[90dvh] sm:max-w-2xl sm:rounded-3xl sm:border sm:border-line sm:px-6"
-      >
-        <div className="mb-2 flex justify-end">
-          <button
-            type="button"
-            onClick={onClose}
-            className="inline-flex min-h-11 items-center gap-2 rounded-full border border-line bg-card px-4 text-sm font-medium"
-          >
-            <X className="size-4" aria-hidden />
-            Close
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
   );
 }
 
@@ -541,7 +930,7 @@ function AddSheet({
     <Sheet title="Add a prompt" onClose={onClose}>
       <h2 className="font-display text-3xl font-semibold">Add one we learned</h2>
       <p className="mt-2 text-muted">
-        It stays on this browser. Use Save for Git when you want it in the private repo.
+        It stays on this browser. Use Save for Git when you want it in the repo.
       </p>
       <form
         className="mt-5 flex flex-col gap-4"
@@ -578,7 +967,7 @@ function AddSheet({
           <input
             value={tool}
             onChange={(event) => setTool(event.target.value)}
-            className="mt-1 min-h-12 w-full rounded-2xl border border-line bg-card px-3 text-base font-normal outline-none focus:border-ember"
+            className="mt-1 min-h-12 w-full rounded-2xl border border-line bg-card px-3 text-base font-normal focus:border-ember"
           />
         </label>
         <label className="block text-sm font-medium">
@@ -586,7 +975,7 @@ function AddSheet({
           <select
             value={category}
             onChange={(event) => setCategory(event.target.value as CategoryId)}
-            className="mt-1 min-h-12 w-full rounded-2xl border border-line bg-card px-3 text-base font-normal outline-none focus:border-ember"
+            className="mt-1 min-h-12 w-full rounded-2xl border border-line bg-card px-3 text-base font-normal focus:border-ember"
           >
             {categories.map((cat) => (
               <option key={cat.id} value={cat.id}>
@@ -602,7 +991,7 @@ function AddSheet({
             onChange={(event) => setBody(event.target.value)}
             rows={8}
             placeholder="Paste the prompt. Put words to change inside [BRACKETS]."
-            className="mt-1 w-full rounded-2xl border border-line bg-card px-3 py-3 font-sans text-base font-normal leading-relaxed outline-none focus:border-ember"
+            className="mt-1 w-full rounded-2xl border border-line bg-card px-3 py-3 font-sans text-base font-normal leading-relaxed focus:border-ember"
           />
         </label>
         {error ? <p className="text-sm font-medium text-ember">{error}</p> : null}
@@ -635,7 +1024,7 @@ function Field({
         value={value}
         onChange={(event) => onChange(event.target.value)}
         placeholder={placeholder}
-        className="mt-1 min-h-12 w-full rounded-2xl border border-line bg-card px-3 text-base font-normal outline-none placeholder:text-muted focus:border-ember"
+        className="mt-1 min-h-12 w-full rounded-2xl border border-line bg-card px-3 text-base font-normal placeholder:text-muted focus:border-ember"
       />
     </label>
   );
