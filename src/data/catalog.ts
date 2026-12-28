@@ -80,6 +80,30 @@ export const categories: Category[] = [
 
 export const prompts: PromptItem[] = [
   {
+    id: "think-30x-ahead",
+    title: "Think 30x ahead",
+    plain: "Looks ahead before answering: what fails, what happens next, what you already own, and one clear pick.",
+    tool: "Grok Bot",
+    category: "grokbot",
+    steps: [
+      "Write the idea or decision in plain words.",
+      "Paste this prompt and answer the one question it asks.",
+      "Read the pick, then run the smallest next step it names.",
+    ],
+    body: `Think 30x ahead about this before you answer: [THE IDEA, DECISION OR PROBLEM]
+
+Work through this silently, then reply in this order:
+1. One-line verdict. Restate my real goal in one sentence. If I am asking the wrong question, say so and reframe it.
+2. Pre-mortem: the 3 likeliest ways this fails, and the fix for each.
+3. Look 30x ahead: what happens if this works (10x customers, 10x content, 10x team)? What will competitors do in 6-12 months? What do I already own that this can reuse (skills, pages, bots, data, contacts)?
+4. Gaps and risks: mark each Verified or Unverified, with how to check.
+5. Option A vs Option B: top 3 pros and top 3 cons each. Make them genuinely different. Score each 1-5 on: golden opportunity, unfair advantage, scalability, ease of use, speed to first money or saving, risk.
+6. Unfair advantage: the one thing that makes this easier for me than for anyone else.
+7. One clear pick and why in one sentence. The smallest next step that proves it, with a success number. What not to do now.
+
+Be honest. Name what is weak before what is strong. No hype. Never invent numbers, prices, dates or sources. If you do not know, say Unverified and how to check. If something is still unclear, ask one question at a time with your recommended answer first.`,
+  },
+  {
     id: "grill-me",
     title: "Grill me before you build",
     plain: "The bot asks one question at a time, with a suggested answer, before it makes anything.",
